@@ -798,6 +798,273 @@ public sealed class S3EndpointTests : IAsyncLifetime
             + parts.Length.ToString(CultureInfo.InvariantCulture);
     }
 
+    [Fact]
+    public async Task AnonymousGet_WithoutABucketPolicy_Is403()
+    {
+        await SendAsync("PUT", "/photos/public.txt", CreatePayload(32));
+
+        var get = await SendAnonymousAsync("GET", "/photos/public.txt");
+
+        Assert.Equal(StatusCodes.Status403Forbidden, get.Status);
+        Assert.Equal(S3ErrorCodes.AccessDenied, ErrorCodeOf(get));
+    }
+
+    [Fact]
+    public async Task AnonymousGet_ReadsAnObjectTheBucketPolicyOpensToEveryone()
+    {
+        var payload = CreatePayload(2048);
+        var put = await SendAsync(
+            "PUT",
+            "/photos/public.txt",
+            payload,
+            headers: new Dictionary<string, string> { ["Content-Type"] = "text/plain" });
+        SetBucketPolicy(PublicReadPolicy());
+
+        var get = await SendAnonymousAsync("GET", "/photos/public.txt");
+
+        Assert.Equal(StatusCodes.Status200OK, get.Status);
+        Assert.Equal(payload, get.Body);
+        Assert.Equal("text/plain", get.ContentType);
+        Assert.Equal(put.Headers["ETag"].ToString(), get.Headers["ETag"].ToString());
+
+        var head = await SendAnonymousAsync("HEAD", "/photos/public.txt");
+        Assert.Equal(StatusCodes.Status200OK, head.Status);
+        Assert.Empty(head.Body);
+        Assert.Equal(payload.Length, (int)head.ContentLength!.Value);
+    }
+
+    [Fact]
+    public async Task AnonymousGet_OnAMissingKey_Is403WithoutListBucket()
+    {
+        SetBucketPolicy(PublicReadPolicy());
+
+        var get = await SendAnonymousAsync("GET", "/photos/missing.txt");
+
+        Assert.Equal(StatusCodes.Status403Forbidden, get.Status);
+        Assert.Equal(S3ErrorCodes.AccessDenied, ErrorCodeOf(get));
+    }
+
+    [Fact]
+    public async Task AnonymousGet_OnAMissingKey_Is404WhenThePolicyAlsoGrantsListBucket()
+    {
+        SetBucketPolicy("""
+            {"Statement":[{"Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:ListBucket"],
+              "Resource":["arn:aws:s3:::photos/*","arn:aws:s3:::photos"]}]}
+            """);
+
+        var get = await SendAnonymousAsync("GET", "/photos/missing.txt");
+        Assert.Equal(StatusCodes.Status404NotFound, get.Status);
+        Assert.Equal(S3ErrorCodes.NoSuchKey, ErrorCodeOf(get));
+
+        var list = await SendAnonymousAsync("GET", "/photos");
+        Assert.Equal(StatusCodes.Status200OK, list.Status);
+    }
+
+    [Fact]
+    public async Task AnonymousGet_HonoursAnExplicitDeny()
+    {
+        await SendAsync("PUT", "/photos/private/secret.txt", CreatePayload(16));
+        SetBucketPolicy("""
+            {"Statement":[
+              {"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"},
+              {"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/private/*"}
+            ]}
+            """);
+
+        var denied = await SendAnonymousAsync("GET", "/photos/private/secret.txt");
+
+        Assert.Equal(StatusCodes.Status403Forbidden, denied.Status);
+        Assert.Equal(S3ErrorCodes.AccessDenied, ErrorCodeOf(denied));
+    }
+
+    [Fact]
+    public async Task AnonymousGet_IgnoresAStatementForAnotherPrincipal()
+    {
+        await SendAsync("PUT", "/photos/scoped.txt", CreatePayload(16));
+        SetBucketPolicy("""
+            {"Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:user/a"},
+              "Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"}]}
+            """);
+
+        var get = await SendAnonymousAsync("GET", "/photos/scoped.txt");
+
+        Assert.Equal(StatusCodes.Status403Forbidden, get.Status);
+    }
+
+    [Fact]
+    public async Task AnonymousWrite_IsDeniedEvenWhenThePolicyAllowsIt()
+    {
+        SetBucketPolicy("""
+            {"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*",
+              "Resource":["arn:aws:s3:::photos/*","arn:aws:s3:::photos"]}]}
+            """);
+
+        var put = await SendAnonymousAsync("PUT", "/photos/drop.txt");
+        Assert.Equal(StatusCodes.Status403Forbidden, put.Status);
+        Assert.Equal(S3ErrorCodes.AccessDenied, ErrorCodeOf(put));
+
+        var delete = await SendAnonymousAsync("DELETE", "/photos/drop.txt");
+        Assert.Equal(StatusCodes.Status403Forbidden, delete.Status);
+    }
+
+    [Fact]
+    public async Task APublicBucket_DoesNotChangeSignedRequests()
+    {
+        SetBucketPolicy(PublicReadPolicy());
+        var payload = CreatePayload(64);
+
+        var put = await SendAsync("PUT", "/photos/signed.txt", payload);
+        Assert.Equal(StatusCodes.Status200OK, put.Status);
+
+        var get = await SendAsync("GET", "/photos/signed.txt");
+        Assert.Equal(StatusCodes.Status200OK, get.Status);
+        Assert.Equal(payload, get.Body);
+    }
+
+    [Fact]
+    public async Task BucketPolicy_RoundTripsAndOpensAnonymousRead()
+    {
+        var payload = CreatePayload(128);
+        await SendAsync("PUT", "/photos/guide.txt", payload);
+        var document = PublicReadPolicy();
+
+        var put = await SendAsync(
+            "PUT",
+            "/photos",
+            Encoding.UTF8.GetBytes(document),
+            query: new[] { Pair("policy", string.Empty) },
+            headers: new Dictionary<string, string> { ["Content-Type"] = "application/json" });
+        Assert.Equal(StatusCodes.Status204NoContent, put.Status);
+
+        var fetch = await SendAsync("GET", "/photos", query: new[] { Pair("policy", string.Empty) });
+        Assert.Equal(StatusCodes.Status200OK, fetch.Status);
+        Assert.Equal("application/json", fetch.ContentType);
+        Assert.Equal(document, Encoding.UTF8.GetString(fetch.Body));
+
+        var anonymous = await SendAnonymousAsync("GET", "/photos/guide.txt");
+        Assert.Equal(StatusCodes.Status200OK, anonymous.Status);
+        Assert.Equal(payload, anonymous.Body);
+    }
+
+    [Fact]
+    public async Task BucketPolicy_RejectsAMalformedDocument()
+    {
+        var put = await SendAsync(
+            "PUT",
+            "/photos",
+            Encoding.UTF8.GetBytes("{\"Statement\": 3}"),
+            query: new[] { Pair("policy", string.Empty) });
+
+        Assert.Equal(StatusCodes.Status400BadRequest, put.Status);
+        Assert.Equal(S3ErrorCodes.MalformedPolicy, ErrorCodeOf(put));
+
+        var missing = await SendAsync("GET", "/photos", query: new[] { Pair("policy", string.Empty) });
+        Assert.Equal(StatusCodes.Status404NotFound, missing.Status);
+        Assert.Equal(S3ErrorCodes.NoSuchBucketPolicy, ErrorCodeOf(missing));
+    }
+
+    [Fact]
+    public async Task DeletingTheBucketPolicy_ClosesAnOpenBucketAgain()
+    {
+        await SendAsync("PUT", "/photos/closed.txt", CreatePayload(32));
+        await SendAsync(
+            "PUT",
+            "/photos",
+            Encoding.UTF8.GetBytes(PublicReadPolicy()),
+            query: new[] { Pair("policy", string.Empty) });
+        Assert.Equal(
+            StatusCodes.Status200OK,
+            (await SendAnonymousAsync("GET", "/photos/closed.txt")).Status);
+
+        var delete = await SendAsync("DELETE", "/photos", query: new[] { Pair("policy", string.Empty) });
+        Assert.Equal(StatusCodes.Status204NoContent, delete.Status);
+
+        var anonymous = await SendAnonymousAsync("GET", "/photos/closed.txt");
+        Assert.Equal(StatusCodes.Status403Forbidden, anonymous.Status);
+
+        var fetch = await SendAsync("GET", "/photos", query: new[] { Pair("policy", string.Empty) });
+        Assert.Equal(S3ErrorCodes.NoSuchBucketPolicy, ErrorCodeOf(fetch));
+    }
+
+    [Fact]
+    public async Task Anonymous_CannotReadTheBucketPolicyItself()
+    {
+        await SendAsync(
+            "PUT",
+            "/photos",
+            Encoding.UTF8.GetBytes(PublicReadPolicy()),
+            query: new[] { Pair("policy", string.Empty) });
+
+        var fetch = await SendAnonymousAsync("GET", "/photos", query: new[] { Pair("policy", string.Empty) });
+
+        Assert.Equal(StatusCodes.Status403Forbidden, fetch.Status);
+        Assert.Equal(S3ErrorCodes.AccessDenied, ErrorCodeOf(fetch));
+    }
+
+    private void SetBucketPolicy(string document)
+    {
+        _store.PutBucketPolicyAsync(
+                new BucketPolicyRecord(BucketName, document, Timestamp.ToUnixTimeMilliseconds()))
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    private static string PublicReadPolicy()
+        => """
+            {"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"}]}
+            """;
+
+    /// <summary>
+    /// Sends a request with no signature at all, the way a browser or an
+    /// anonymous S3 client does.
+    /// </summary>
+    private async Task<S3Response> SendAnonymousAsync(
+        string method,
+        string path,
+        IReadOnlyList<KeyValuePair<string, string>>? query = null,
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        using var provider = BuildProvider();
+        var app = new EndpointApplicationBuilder(provider);
+        app.UseS3Sharp();
+        var pipeline = app.Build();
+
+        var context = new DefaultHttpContext { RequestServices = provider };
+        context.Request.Method = method;
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString(HostName);
+        context.Request.Path = path;
+        if (query is { Count: > 0 })
+        {
+            context.Request.QueryString = QueryString.Create(
+                query.Select(pair => new KeyValuePair<string, string?>(pair.Key, pair.Value)));
+        }
+
+        if (headers is not null)
+        {
+            foreach (var header in headers)
+            {
+                context.Request.Headers[header.Key] = header.Value;
+            }
+        }
+
+        context.Request.Body = Stream.Null;
+        context.Response.Body = new MemoryStream();
+
+        await pipeline(context);
+
+        context.Response.Body.Position = 0;
+        using var buffer = new MemoryStream();
+        await context.Response.Body.CopyToAsync(buffer);
+
+        return new S3Response(
+            context.Response.StatusCode,
+            context.Response.ContentType ?? string.Empty,
+            context.Response.ContentLength,
+            buffer.ToArray(),
+            context.Response.Headers);
+    }
+
     private ServiceProvider BuildProvider(Action<S3SharpOptions>? configure = null)
     {
         var services = new ServiceCollection();

@@ -36,10 +36,12 @@ public static class S3ErrorCodes
     public const string InvalidRequest = "InvalidRequest";
     public const string InvalidToken = "InvalidToken";
     public const string KeyTooLongError = "KeyTooLongError";
+    public const string MalformedPolicy = "MalformedPolicy";
     public const string MalformedXML = "MalformedXML";
     public const string MethodNotAllowed = "MethodNotAllowed";
     public const string MissingContentLength = "MissingContentLength";
     public const string NoSuchBucket = "NoSuchBucket";
+    public const string NoSuchBucketPolicy = "NoSuchBucketPolicy";
     public const string NoSuchKey = "NoSuchKey";
     public const string NoSuchUpload = "NoSuchUpload";
     public const string NoSuchVersion = "NoSuchVersion";
@@ -65,7 +67,7 @@ public static class S3ErrorCodes
                 or InvalidToken
                 or RequestTimeTooSkewed
                 or SignatureDoesNotMatch => 403,
-            NoSuchBucket or NoSuchKey or NoSuchUpload or NoSuchVersion => 404,
+            NoSuchBucket or NoSuchBucketPolicy or NoSuchKey or NoSuchUpload or NoSuchVersion => 404,
             MethodNotAllowed => 405,
             BucketAlreadyExists or BucketAlreadyOwnedByYou or BucketNotEmpty => 409,
             MissingContentLength => 411,

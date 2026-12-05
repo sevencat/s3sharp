@@ -42,6 +42,7 @@ internal sealed class S3Endpoint
     private const string DefaultContentType = "application/octet-stream";
     private const string DefaultStorageClass = "STANDARD";
     private const int CopyBufferSize = 64 * 1024;
+    private const int MaxPolicyLength = 20 * 1024;
 
     private static readonly IReadOnlyDictionary<S3ChecksumAlgorithm, string> EmptyChecksums =
         new Dictionary<S3ChecksumAlgorithm, string>();
@@ -113,7 +114,27 @@ internal sealed class S3Endpoint
             return;
         }
 
-        if (!IsAllowed(operation, authentication.Identity!))
+        var identity = authentication.Identity!;
+        var hideMissingObjects = false;
+        if (identity.IsAnonymous)
+        {
+            var grant = await AuthorizeAnonymousAsync(store, operation, cancellationToken);
+            if (!grant.IsAllowed)
+            {
+                await WriteErrorAsync(
+                    context,
+                    requestId,
+                    S3ErrorCodes.AccessDenied,
+                    "Access Denied.");
+                return;
+            }
+
+            // Without s3:ListBucket, S3 answers 403 for a missing key so that an
+            // anonymous caller cannot probe which keys exist.
+            hideMissingObjects = !grant.CanListBucket;
+        }
+
+        if (!IsAllowed(operation, identity))
         {
             await WriteErrorAsync(
                 context,
@@ -130,7 +151,8 @@ internal sealed class S3Endpoint
             new MultipartUploadService(store, objects, _time),
             authentication,
             requestId,
-            _time.GetUtcNow().ToUnixTimeMilliseconds());
+            _time.GetUtcNow().ToUnixTimeMilliseconds(),
+            hideMissingObjects);
 
         await DispatchAsync(scope, operation, query);
     }
@@ -155,6 +177,15 @@ internal sealed class S3Endpoint
                     break;
                 case GetBucketLocationOperation location:
                     await GetBucketLocationAsync(scope, location.BucketName);
+                    break;
+                case GetBucketPolicyOperation policy:
+                    await GetBucketPolicyAsync(scope, policy.BucketName);
+                    break;
+                case PutBucketPolicyOperation putPolicy:
+                    await PutBucketPolicyAsync(scope, putPolicy.BucketName);
+                    break;
+                case DeleteBucketPolicyOperation deletePolicy:
+                    await DeleteBucketPolicyAsync(scope, deletePolicy.BucketName);
                     break;
                 case DeleteBucketOperation delete:
                     await DeleteBucketAsync(scope, delete.BucketName);
@@ -229,8 +260,10 @@ internal sealed class S3Endpoint
             await WriteErrorAsync(
                 scope.Http,
                 scope.RequestId,
-                S3ErrorCodes.NoSuchBucket,
-                "The specified bucket does not exist.");
+                scope.HideMissingObjects ? S3ErrorCodes.AccessDenied : S3ErrorCodes.NoSuchBucket,
+                scope.HideMissingObjects
+                    ? "Access Denied."
+                    : "The specified bucket does not exist.");
         }
         catch (MetadataTokenException exception)
         {
@@ -274,6 +307,9 @@ internal sealed class S3Endpoint
             CreateBucketOperation create => Allows("s3:CreateBucket", create.BucketName, null),
             HeadBucketOperation head => Allows("s3:ListBucket", head.BucketName, null),
             GetBucketLocationOperation location => Allows("s3:GetBucketLocation", location.BucketName, null),
+            GetBucketPolicyOperation policy => Allows("s3:GetBucketPolicy", policy.BucketName, null),
+            PutBucketPolicyOperation putPolicy => Allows("s3:PutBucketPolicy", putPolicy.BucketName, null),
+            DeleteBucketPolicyOperation deletePolicy => Allows("s3:DeleteBucketPolicy", deletePolicy.BucketName, null),
             DeleteBucketOperation delete => Allows("s3:DeleteBucket", delete.BucketName, null),
             ListObjectsOperation list => Allows("s3:ListBucket", list.BucketName, null),
             PutObjectOperation put => Allows("s3:PutObject", put.BucketName, put.ObjectKey),
@@ -297,6 +333,53 @@ internal sealed class S3Endpoint
         bool Allows(string action, string bucket, string? key)
             => S3PolicyEvaluator.IsAllowed(action, bucket, key, identity.PolicyJson, parentPolicyJson: null);
     }
+
+    /// <summary>
+    /// Decides an unsigned request. Only read operations are mapped to a bucket
+    /// policy action; everything else is denied outright, so a policy that grants
+    /// <c>s3:PutObject</c> to <c>"Principal": "*"</c> cannot turn the data plane
+    /// into an open drop box.
+    /// </summary>
+    private static async Task<AnonymousGrant> AuthorizeAnonymousAsync(
+        MetadataStore store,
+        S3Operation operation,
+        CancellationToken cancellationToken)
+    {
+        if (AnonymousAction(operation) is not { } target)
+        {
+            return default;
+        }
+
+        var stored = await store.FindBucketPolicyAsync(target.Bucket, cancellationToken);
+        if (stored is null
+            || !S3Policy.TryParse(stored.Document, out var policy, out _)
+            || policy is null
+            || !policy.IsAllowedForAnonymous(target.Action, target.Bucket, target.Key))
+        {
+            return default;
+        }
+
+        return new AnonymousGrant(
+            IsAllowed: true,
+            CanListBucket: policy.IsAllowedForAnonymous("s3:ListBucket", target.Bucket, null));
+    }
+
+    /// <summary>
+    /// Maps an operation an anonymous caller may attempt to the bucket policy
+    /// action that governs it. Anything absent from this table is denied, which
+    /// keeps anonymous requests read-only.
+    /// </summary>
+    private static (string Action, string Bucket, string? Key)? AnonymousAction(S3Operation operation)
+        => operation switch
+        {
+            HeadBucketOperation head => ("s3:ListBucket", head.BucketName, null),
+            GetBucketLocationOperation location => ("s3:GetBucketLocation", location.BucketName, null),
+            ListObjectsOperation list => ("s3:ListBucket", list.BucketName, null),
+            ListObjectVersionsOperation versions => ("s3:ListBucketVersions", versions.BucketName, null),
+            GetObjectOperation get => ("s3:GetObject", get.BucketName, get.ObjectKey),
+            HeadObjectOperation headObject => ("s3:GetObject", headObject.BucketName, headObject.ObjectKey),
+            _ => null,
+        };
 
     private static string Describe(S3Operation operation) => operation switch
     {
@@ -444,6 +527,108 @@ internal sealed class S3Endpoint
             scope.Http,
             StatusCodes.Status200OK,
             S3Xml.LocationConstraint(region: null));
+    }
+
+    /// <summary>
+    /// Returns the raw policy document. S3 serves this subresource as JSON rather
+    /// than as an XML envelope, so the stored text goes back unchanged.
+    /// </summary>
+    private static async Task GetBucketPolicyAsync(OperationScope scope, string bucket)
+    {
+        if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        var policy = await scope.Store.FindBucketPolicyAsync(bucket, scope.CancellationToken);
+        if (policy is null)
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.NoSuchBucketPolicy,
+                "The bucket policy does not exist.");
+            return;
+        }
+
+        var response = scope.Http.Response;
+        response.StatusCode = StatusCodes.Status200OK;
+        response.ContentType = "application/json";
+        await response.WriteAsync(policy.Document, scope.CancellationToken);
+    }
+
+    /// <summary>
+    /// Replaces the bucket policy. The document must parse as a policy, because
+    /// the data plane evaluates it for every anonymous request.
+    /// </summary>
+    private static async Task PutBucketPolicyAsync(OperationScope scope, string bucket)
+    {
+        if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        string document;
+        try
+        {
+            using var reader = new StreamReader(
+                scope.Http.Request.Body,
+                System.Text.Encoding.UTF8,
+                detectEncodingFromByteOrderMarks: true,
+                bufferSize: 1024,
+                leaveOpen: true);
+            document = await reader.ReadToEndAsync(scope.CancellationToken);
+        }
+        catch (IOException)
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.InternalError,
+                "The policy document could not be read.");
+            return;
+        }
+
+        if (document.Length > MaxPolicyLength)
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.MalformedPolicy,
+                "The policy document is larger than 20 KB.");
+            return;
+        }
+
+        if (!S3Policy.TryParse(document, out _, out var error))
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.MalformedPolicy,
+                error ?? "The policy document is not valid.");
+            return;
+        }
+
+        await scope.Store.PutBucketPolicyAsync(
+            new BucketPolicyRecord(bucket, document, scope.NowMs),
+            scope.CancellationToken);
+
+        scope.Http.Response.StatusCode = StatusCodes.Status204NoContent;
+    }
+
+    /// <summary>Removes the bucket policy; a bucket without one is not an error.</summary>
+    private static async Task DeleteBucketPolicyAsync(OperationScope scope, string bucket)
+    {
+        if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        await scope.Store.DeleteBucketPolicyAsync(bucket, scope.CancellationToken);
+        scope.Http.Response.StatusCode = StatusCodes.Status204NoContent;
     }
 
     private static async Task DeleteBucketAsync(OperationScope scope, string bucket)
@@ -886,8 +1071,10 @@ internal sealed class S3Endpoint
             await WriteErrorAsync(
                 scope.Http,
                 scope.RequestId,
-                S3ErrorCodes.NoSuchBucket,
-                "The specified bucket does not exist.");
+                scope.HideMissingObjects ? S3ErrorCodes.AccessDenied : S3ErrorCodes.NoSuchBucket,
+                scope.HideMissingObjects
+                    ? "Access Denied."
+                    : "The specified bucket does not exist.");
             return;
         }
 
@@ -897,8 +1084,10 @@ internal sealed class S3Endpoint
             await WriteErrorAsync(
                 scope.Http,
                 scope.RequestId,
-                S3ErrorCodes.NoSuchKey,
-                "The specified key does not exist.");
+                scope.HideMissingObjects ? S3ErrorCodes.AccessDenied : S3ErrorCodes.NoSuchKey,
+                scope.HideMissingObjects
+                    ? "Access Denied."
+                    : "The specified key does not exist.");
             return;
         }
 
@@ -2086,7 +2275,15 @@ internal sealed class S3Endpoint
         public ValueTask DisposeAsync() => _file.DisposeAsync();
     }
 
+    /// <summary>What an unsigned request may do on one bucket.</summary>
+    private readonly record struct AnonymousGrant(bool IsAllowed, bool CanListBucket);
+
     /// <summary>Per-request state shared by the operation handlers.</summary>
+    /// <param name="HideMissingObjects">
+    /// True for an anonymous caller that may not list the bucket: a missing bucket
+    /// or key then answers 403 instead of 404, as S3 does, so the caller cannot
+    /// tell a absent key from one it has no right to read.
+    /// </param>
     private readonly record struct OperationScope(
         HttpContext Http,
         MetadataStore Store,
@@ -2094,7 +2291,8 @@ internal sealed class S3Endpoint
         MultipartUploadService Multipart,
         S3AuthenticationResult Authentication,
         string RequestId,
-        long NowMs)
+        long NowMs,
+        bool HideMissingObjects = false)
     {
         public CancellationToken CancellationToken => Http.RequestAborted;
 

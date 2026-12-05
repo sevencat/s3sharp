@@ -2,7 +2,42 @@
 
 自托管的 S3 兼容对象存储：单个 .NET 进程同时提供 S3 数据面、STS 临时凭据和 Web 控制台，元数据存 SQLite，对象数据存本地文件系统。
 
-本文分三部分：与 AWS S3 官方实现的**差异及影响**、凭据的**失效机制**（预签名 URL 何时被拒、STS 会话何时死掉）、以及**清理与维护**的实际边界。
+本文分四部分：**公开读**的配置与判定规则、与 AWS S3 官方实现的**差异及影响**、凭据的**失效机制**（预签名 URL 何时被拒、STS 会话何时死掉）、以及**清理与维护**的实际边界。
+
+## 公开读（桶策略 + 匿名访问）
+
+没有 ACL，公开访问靠**桶策略**。`?policy` 的 GET/PUT/DELETE 已实现，控制台编辑的也是同一份策略。
+
+给 `photos` 桶开公开读（`aws s3api put-bucket-policy --bucket photos --policy file://public.json`）：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::photos/*"
+    }
+  ]
+}
+```
+
+之后 `curl http://host:5000/photos/cat.jpg` 不带任何签名就能拿到对象，浏览器、`<img>`、CDN 回源都可直接用。
+
+**匿名能做什么**：`GetObject`、`HeadObject`、`ListObjects`（V1/V2）、`ListObjectVersions`、`HeadBucket`、`GetBucketLocation`。其余动作——`PutObject`、`DeleteObject`、`CopyObject` 以及各类 `?` 子资源——即使策略写了 `Allow` 也一律 403。这是与 S3 的刻意差异：匿名写会把桶变成公开投放点。
+
+**与 S3 一致的判定规则**：
+
+- 语句的 `Principal` 必须是 `"*"`（`{"AWS": "*"}` 同样算）；写具体 ARN、或干脆不写 `Principal` 的语句，匿名不匹配。
+- `Deny` 优先于 `Allow`。
+- 对象不存在时，没有 `s3:ListBucket` 权限返回 403 `AccessDenied`，有列举权限才返回 404 `NoSuchKey`——匿名无法靠 404/403 探测 key 是否存在。
+- 桶不存在、策略不存在、无权限，一律 403，不泄露桶是否存在。
+
+**一处 fail-closed 的偏差**：策略中只要出现 `Condition`（例如 `IpAddress`），整份策略对匿名请求都不生效，直接 403。条件无法在数据面求值，忽略它会把"只允许内网"悄悄放大成"对所有人开放"。需要按来源限制时用签名访问，或在反向代理上做。
+
+没有签名但带了 `x-amz-security-token` 的请求按坏签名处理（403），不会降级成匿名。
 
 ## 与 AWS S3 的差异
 
@@ -24,12 +59,12 @@ S3Sharp 的目标是"单机自托管、够用的 S3 子集"，不是行为等价
 - 影响：覆盖写即永久丢弃旧内容，无法恢复误删；`mc version enable`、`rclone --s3-versions` 这类按版本同步的功能不可用；客户端按 versionId 删改只会落到当前版本。
 - 规避：需要快照就自己留副本（复制到另一个 key/桶）。
 
-**3. 没有 ACL、桶策略、匿名访问**
+**3. 有桶策略与匿名只读，没有 ACL**
 
-桶与对象的 `?acl`、`?policy`、`?publicAccessBlock` 全部 501，`x-amz-acl` 与 `x-amz-grant-*` 头被忽略。未签名的请求直接 403 `AccessDenied`。
+`?policy` 的 GET/PUT/DELETE 已实现（`bucket_policy` 表），未签名请求按桶策略判定，详见上文"公开读"。`?acl`、`?publicAccessBlock` 仍是 501，`x-amz-acl` 与 `x-amz-grant-*` 头被忽略——`x-amz-acl: public-read` **不会**让对象公开，必须写桶策略。
 
-- 影响：做不了公开桶，也不能把桶挂到 CDN 回源；对外分享的唯一手段是预签名 URL；STS 会话策略只作用于 `s3:*` 数据面，且只能收缩、不能放大。
-- 规避：每个访问者一条 access key，或按需签发预签名 URL。
+- 影响：公开读、CDN 匿名回源可用；但匿名**只能读**，写操作即使策略允许也 403；策略中的 `Condition` 对匿名一律不生效（fail closed）；对象级 ACL 不受支持。
+- 规避：需要公开写时让客户端用自己的 key，或由后端中转；需要按 IP 限制时在反向代理上做。
 
 **4. 没有 CORS**
 
@@ -101,14 +136,14 @@ S3Sharp 的目标是"单机自托管、够用的 S3 子集"，不是行为等价
 
 - 只支持 **SigV4**（header 与 presigned query），不支持 SigV2（`AWSAccessKeyId`/`Signature`）。
 - `aws-chunked` 是完整支持的：chunk 签名链、`x-amz-trailer-signature`、trailer checksum 全部校验，所以 AWS SDK 的流式校验上传能直接用。
-- 未签名请求一律 403 `AccessDenied`，没有匿名读。
+- 未签名请求按**匿名身份**处理：只有桶策略里 `Principal: "*"` 允许的读操作才放行，其余 403 `AccessDenied`。
 - 会话策略只约束数据面动作；`AssumeRole`/`GetSessionToken` 固定要求 root key，`GetCallerIdentity` 两者都可。
 
 ### 五、静默忽略清单
 
 下面这些请求头/参数**不报错也不生效**，排查问题时最容易踩：
 
-`x-amz-acl`、`x-amz-grant-*`、`x-amz-tagging`、`x-amz-website-redirect-location`、`x-amz-server-side-encryption*`、`x-amz-checksum-mode`（GET 侧）、`If-Range`、`UploadPart` 上的 `x-amz-copy-source`、逗号分隔的多段 `Range`。
+`x-amz-acl`（含 `public-read`，公开访问请写桶策略）、`x-amz-grant-*`、`x-amz-tagging`、`x-amz-website-redirect-location`、`x-amz-server-side-encryption*`、`x-amz-checksum-mode`（GET 侧）、`If-Range`、`UploadPart` 上的 `x-amz-copy-source`、逗号分隔的多段 `Range`。
 
 ### 六、客户端可用性速查
 
@@ -117,9 +152,10 @@ S3Sharp 的目标是"单机自托管、够用的 S3 子集"，不是行为等价
 | `mc mirror`/`s3cmd`/`rclone` 的普通上传下载、列举、删除 | 可用（V1 与 V2 列举都支持） |
 | 服务端复制 ≤ 5 GiB | 可用（`CopyObject`） |
 | 服务端复制 > 5 GiB | 不可用（无 `UploadPartCopy`） |
-| `sql`、`version`、`ilm`、`tag`、`anonymous` 相关子命令 | 不可用（501 或规则不执行） |
+| `sql`、`version`、`ilm`、`tag` 相关子命令 | 不可用（501 或规则不执行） |
+| `mc anonymous set download`（写桶策略） | 可用（`?policy`），见"公开读" |
 | 浏览器跨域直传、presigned POST | 不可用（无 CORS） |
-| 公开读 / CDN 回源 | 不可用（必须签名，用预签名 URL） |
+| 公开读 / CDN 匿名回源 | 可用（桶策略 + `s3:GetObject`，仅读） |
 | 多实例 / 共享 NAS / 水平扩展 | 不可用（单实例锁 + 拒绝网络盘） |
 | `aws sts get-caller-identity` | 可用（探活推荐） |
 

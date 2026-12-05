@@ -20,6 +20,9 @@ namespace S3Sharp.Hosting;
 /// disabled or expired parent revokes it immediately. Without a token the access
 /// key id must exist, be enabled, and be unexpired. Only then is the secret used
 /// to check the SigV4 signature, scoped to the <c>s3</c> service.
+/// A request with neither an <c>Authorization</c> header nor presign parameters
+/// succeeds as <see cref="S3Identity.Anonymous"/>; the data plane then decides
+/// from the bucket policy whether that caller may read.
 /// </remarks>
 public sealed class S3RequestAuthenticator
 {
@@ -91,9 +94,18 @@ public sealed class S3RequestAuthenticator
         }
         else
         {
-            return S3AuthenticationResult.Fail(
-                S3ErrorCodes.AccessDenied,
-                "The request is not signed.");
+            // No signature material at all: the caller is anonymous. A security
+            // token without a signature is a broken signed request rather than an
+            // anonymous one, so it keeps failing instead of being downgraded.
+            if (request.GetHeader(SecurityTokenHeader) is not null
+                || request.GetQuery(SecurityTokenQuery) is not null)
+            {
+                return S3AuthenticationResult.Fail(
+                    S3ErrorCodes.AccessDenied,
+                    "The request is missing a signature.");
+            }
+
+            return S3AuthenticationResult.Success(S3Identity.Anonymous);
         }
 
         var scope = header is not null ? header.Scope : presigned!.Scope;

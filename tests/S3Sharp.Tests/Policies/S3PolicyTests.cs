@@ -131,6 +131,70 @@ public sealed class S3PolicyTests
         Assert.False(string.IsNullOrWhiteSpace(error));
     }
 
+    [Fact]
+    public void AnonymousEvaluationNeedsAnEveryonePrincipal()
+    {
+        var publicRead = """
+            {"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"}]}
+            """;
+        var namedPrincipal = """
+            {"Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:user/a"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"}]}
+            """;
+
+        Assert.True(Parse(publicRead).IsAllowedForAnonymous("s3:GetObject", "photos", "a.jpg"));
+        Assert.False(Parse(namedPrincipal).IsAllowedForAnonymous("s3:GetObject", "photos", "a.jpg"));
+        Assert.False(Parse(Allow("s3:GetObject", "arn:aws:s3:::photos/*"))
+            .IsAllowedForAnonymous("s3:GetObject", "photos", "a.jpg"));
+
+        // The identity view keeps ignoring Principal, so a key's own policy is unchanged.
+        Assert.True(Parse(namedPrincipal).IsAllowed("s3:GetObject", "photos", "a.jpg"));
+    }
+
+    [Fact]
+    public void AnonymousEvaluationAcceptsAnAwsStarAndWildcardActions()
+    {
+        var policy = """
+            {"Statement":[{"Effect":"Allow","Principal":{"AWS":["*"]},"Action":"s3:Get*","Resource":"arn:aws:s3:::photos/*"}]}
+            """;
+
+        var parsed = Parse(policy);
+
+        Assert.True(parsed.IsAllowedForAnonymous("s3:GetObject", "photos", "a/b.jpg"));
+        Assert.False(parsed.IsAllowedForAnonymous("s3:PutObject", "photos", "a.jpg"));
+    }
+
+    [Fact]
+    public void AnonymousExplicitDenyOverridesAllow()
+    {
+        var policy = """
+            {"Statement":[
+              {"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"},
+              {"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/private/*"}
+            ]}
+            """;
+
+        var parsed = Parse(policy);
+
+        Assert.True(parsed.IsAllowedForAnonymous("s3:GetObject", "photos", "a.jpg"));
+        Assert.False(parsed.IsAllowedForAnonymous("s3:GetObject", "photos", "private/a.jpg"));
+    }
+
+    [Fact]
+    public void AnonymousEvaluationDeniesWhenAnyStatementHasACondition()
+    {
+        var policy = """
+            {"Statement":[
+              {"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/*"},
+              {"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/private/*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}
+            ]}
+            """;
+
+        var parsed = Parse(policy);
+
+        Assert.False(parsed.IsAllowedForAnonymous("s3:GetObject", "photos", "a.jpg"));
+        Assert.True(parsed.IsAllowed("s3:GetObject", "photos", "a.jpg"));
+    }
+
     private static S3Policy Parse(string json)
     {
         Assert.True(S3Policy.TryParse(json, out var policy, out var error), error);

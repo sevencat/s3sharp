@@ -24,7 +24,6 @@ public static class S3OperationClassifier
         "notification",
         "object-lock",
         "ownershipControls",
-        "policy",
         "publicAccessBlock",
         "replication",
         "requestPayment",
@@ -92,6 +91,17 @@ public static class S3OperationClassifier
         if (query.ContainsKey("location"))
         {
             return new GetBucketLocationOperation(bucketName);
+        }
+
+        if (query.ContainsKey("policy"))
+        {
+            return method switch
+            {
+                "GET" => new GetBucketPolicyOperation(bucketName),
+                "PUT" => new PutBucketPolicyOperation(bucketName),
+                "DELETE" => new DeleteBucketPolicyOperation(bucketName),
+                _ => new UnsupportedBucketOperation(bucketName, "policy"),
+            };
         }
 
         if (query.ContainsKey("versions"))

@@ -232,9 +232,24 @@ public sealed class S3RequestAuthenticatorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task UnsignedRequest_ReturnsAccessDenied()
+    public async Task UnsignedRequest_IsAuthenticatedAsAnonymous()
     {
         var result = await _authenticator.AuthenticateAsync(new SigV4Request("GET", "/bucket/key"));
+
+        Assert.True(result.Succeeded);
+        Assert.True(result.Identity!.IsAnonymous);
+        Assert.Null(result.Error);
+    }
+
+    [Fact]
+    public async Task UnsignedRequestWithASessionToken_IsRejected()
+    {
+        var request = new SigV4Request(
+            "GET",
+            "/bucket/key",
+            headers: new[] { new KeyValuePair<string, string>("x-amz-security-token", "token") });
+
+        var result = await _authenticator.AuthenticateAsync(request);
 
         Assert.False(result.Succeeded);
         Assert.Equal(S3ErrorCodes.AccessDenied, result.Error!.Code);

@@ -10,10 +10,11 @@ public enum S3PolicyEffect
 }
 
 /// <summary>
-/// An IAM-style policy document limited to what temporary S3 credentials need:
-/// <c>Effect</c>, <c>Action</c>/<c>NotAction</c>, and
-/// <c>Resource</c>/<c>NotResource</c>, with <c>*</c> and <c>?</c> wildcards.
-/// Conditions, principals and the rest of IAM are intentionally not modelled.
+/// An IAM-style policy document limited to what temporary S3 credentials and
+/// bucket policies need: <c>Effect</c>, <c>Action</c>/<c>NotAction</c>,
+/// <c>Resource</c>/<c>NotResource</c> and <c>Principal</c>, with <c>*</c> and
+/// <c>?</c> wildcards. Conditions and the rest of IAM are intentionally not
+/// modelled.
 /// </summary>
 /// <remarks>
 /// Evaluation follows IAM: an applicable <c>Deny</c> wins over any <c>Allow</c>,
@@ -25,10 +26,16 @@ public sealed class S3Policy
     private const string ResourcePrefix = "arn:aws:s3:::";
 
     private readonly IReadOnlyList<Statement> _statements;
+    private readonly bool _hasConditions;
 
     private S3Policy(IReadOnlyList<Statement> statements)
     {
         _statements = statements;
+
+        foreach (var statement in statements)
+        {
+            _hasConditions |= statement.HasCondition;
+        }
     }
 
     /// <summary>
@@ -81,7 +88,31 @@ public sealed class S3Policy
     /// Evaluates an <c>(action, bucket, key)</c> triple. A <see langword="null"/>
     /// or empty key addresses the bucket itself, which matches the bucket ARN.
     /// </summary>
+    /// <remarks>
+    /// This is the identity-policy view: it ignores <c>Principal</c>, because a
+    /// permission attached to a key applies to that key's sessions regardless of
+    /// who they claim to be.
+    /// </remarks>
     public bool IsAllowed(string action, string bucket, string? key)
+        => Evaluate(action, bucket, key, static _ => true);
+
+    /// <summary>
+    /// Evaluates a request that carries no credentials against a bucket policy.
+    /// Only statements whose <c>Principal</c> is absent or names <c>"*"</c> can
+    /// match, and a document that contains any <c>Condition</c> is treated as
+    /// unreadable for anonymous callers.
+    /// </summary>
+    /// <remarks>
+    /// Conditions cannot be evaluated without the request context, and skipping
+    /// them would silently widen a policy such as "allow <c>s3:GetObject</c> from
+    /// 10.0.0.0/8" into "allow everyone", so the whole document fails closed
+    /// instead.
+    /// </remarks>
+    public bool IsAllowedForAnonymous(string action, string bucket, string? key)
+        => !_hasConditions
+            && Evaluate(action, bucket, key, static statement => statement.AppliesToAnonymous);
+
+    private bool Evaluate(string action, string bucket, string? key, Func<Statement, bool> applies)
     {
         ArgumentException.ThrowIfNullOrEmpty(action);
         ArgumentException.ThrowIfNullOrEmpty(bucket);
@@ -92,7 +123,7 @@ public sealed class S3Policy
         var allowed = false;
         foreach (var statement in _statements)
         {
-            if (!statement.Matches(action, bucketArn, objectArn))
+            if (!applies(statement) || !statement.Matches(action, bucketArn, objectArn))
             {
                 continue;
             }
@@ -162,7 +193,54 @@ public sealed class S3Policy
             actions ?? Array.Empty<string>(),
             notActions ?? Array.Empty<string>(),
             resources ?? Array.Empty<string>(),
-            notResources ?? Array.Empty<string>());
+            notResources ?? Array.Empty<string>(),
+            appliesToAnonymous: ReadPrincipal(element) ?? false,
+            hasCondition: element.TryGetProperty("Condition", out _));
+    }
+
+    /// <summary>
+    /// Reads the <c>Principal</c> of a statement. An absent principal matches an
+    /// anonymous caller not at all: a bucket policy that does not say
+    /// <c>"*"</c> was never meant to be public, and S3 itself rejects a bucket
+    /// policy without one.
+    /// </summary>
+    private static bool? ReadPrincipal(JsonElement element)
+        => element.TryGetProperty("Principal", out var value) ? NamesEveryone(value) : null;
+
+    private static bool NamesEveryone(JsonElement value)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String:
+                return value.GetString() == "*";
+
+            case JsonValueKind.Array:
+                foreach (var item in value.EnumerateArray())
+                {
+                    if (NamesEveryone(item))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+
+            case JsonValueKind.Object:
+                // "Principal": { "AWS": "*" } and its service/federated variants.
+                foreach (var property in value.EnumerateObject())
+                {
+                    if (NamesEveryone(property.Value))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+
+            default:
+                throw new FormatException(
+                    "Principal must be \"*\", a string, an array of strings, or an object of those.");
+        }
     }
 
     /// <summary>Reads a string or a string array; <see langword="null"/> when absent.</summary>
@@ -209,16 +287,26 @@ public sealed class S3Policy
             string[] actions,
             string[] notActions,
             string[] resources,
-            string[] notResources)
+            string[] notResources,
+            bool appliesToAnonymous,
+            bool hasCondition)
         {
             Effect = effect;
             _actions = actions;
             _notActions = notActions;
             _resources = resources;
             _notResources = notResources;
+            AppliesToAnonymous = appliesToAnonymous;
+            HasCondition = hasCondition;
         }
 
         public S3PolicyEffect Effect { get; }
+
+        /// <summary>True when the statement's <c>Principal</c> admits anonymous callers.</summary>
+        public bool AppliesToAnonymous { get; }
+
+        /// <summary>True when the statement carries a <c>Condition</c> this engine cannot evaluate.</summary>
+        public bool HasCondition { get; }
 
         public bool Matches(string action, string bucketArn, string? objectArn)
             => MatchesAction(action) && MatchesResource(bucketArn, objectArn);

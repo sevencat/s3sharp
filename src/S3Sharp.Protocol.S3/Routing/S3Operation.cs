@@ -23,6 +23,12 @@ public sealed record ListObjectVersionsOperation(string BucketName) : S3Operatio
 
 public sealed record GetBucketLocationOperation(string BucketName) : S3Operation;
 
+public sealed record GetBucketPolicyOperation(string BucketName) : S3Operation;
+
+public sealed record PutBucketPolicyOperation(string BucketName) : S3Operation;
+
+public sealed record DeleteBucketPolicyOperation(string BucketName) : S3Operation;
+
 public sealed record DeleteObjectsOperation(string BucketName) : S3Operation;
 
 /// <summary>

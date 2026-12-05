@@ -566,6 +566,60 @@ public sealed class S3ClientSurfaceTests : IAsyncLifetime
     }
 
     /// <summary>
+    /// A bucket policy is the only way to let a browser or an unauthenticated
+    /// client read an object. The policy must round-trip through the SDK and the
+    /// read must survive a real anonymous client.
+    /// </summary>
+    [Fact]
+    public async Task PublicBucketPolicy_OpensReadToAnAnonymousSdkClient()
+    {
+        using var s3 = CreateS3Client();
+        await CreateBucketAsync(s3);
+
+        var payload = CreatePayload(4096, 77);
+        using (var body = new MemoryStream(payload, writable: false))
+        {
+            await CallAsync(
+                () => s3.PutObjectAsync(
+                    new PutObjectRequest { BucketName = Bucket, Key = "public.bin", InputStream = body }),
+                "PutObject");
+        }
+
+        var document = $$"""
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{{Bucket}}/*"}]}
+            """;
+
+        await CallAsync(
+            () => s3.PutBucketPolicyAsync(
+                new PutBucketPolicyRequest { BucketName = Bucket, Policy = document }),
+            "PutBucketPolicy");
+
+        var stored = await CallAsync(
+            () => s3.GetBucketPolicyAsync(new GetBucketPolicyRequest { BucketName = Bucket }),
+            "GetBucketPolicy");
+        Assert.Equal(document, stored.Policy);
+
+        using var anonymous = new AmazonS3Client(new AnonymousAWSCredentials(), CreateS3Config());
+        using (var response = await CallAsync(
+            () => anonymous.GetObjectAsync(new GetObjectRequest { BucketName = Bucket, Key = "public.bin" }),
+            "anonymous GetObject"))
+        {
+            using var buffer = new MemoryStream();
+            await response.ResponseStream.CopyToAsync(buffer);
+            Assert.Equal(payload, buffer.ToArray());
+        }
+
+        await CallAsync(
+            () => s3.DeleteBucketPolicyAsync(new DeleteBucketPolicyRequest { BucketName = Bucket }),
+            "DeleteBucketPolicy");
+
+        var refused = await Assert.ThrowsAnyAsync<AmazonS3Exception>(
+            () => anonymous.GetObjectAsync(new GetObjectRequest { BucketName = Bucket, Key = "public.bin" }));
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Equal("AccessDenied", refused.ErrorCode);
+    }
+
+    /// <summary>
     /// Subresources this server does not implement must answer
     /// <c>NotImplemented</c>; a caller mapping S3 onto a filesystem should be
     /// told "no" rather than receive an empty document it reads as truth.
