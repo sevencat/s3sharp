@@ -112,6 +112,61 @@ public static class S3Xml
         return Serialize(root);
     }
 
+    public static string ListObjectsV1(S3ListObjectsV1Result result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        var root = new XElement(
+            Namespace + "ListBucketResult",
+            new XElement(Namespace + "Name", result.Bucket));
+
+        if (result.Prefix is not null)
+        {
+            root.Add(new XElement(Namespace + "Prefix", result.Prefix));
+        }
+
+        if (result.Marker is not null)
+        {
+            root.Add(new XElement(Namespace + "Marker", result.Marker));
+        }
+
+        if (result.NextMarker is not null)
+        {
+            root.Add(new XElement(Namespace + "NextMarker", result.NextMarker));
+        }
+
+        root.Add(new XElement(Namespace + "MaxKeys", result.MaxKeys));
+
+        if (result.Delimiter is not null)
+        {
+            root.Add(new XElement(Namespace + "Delimiter", result.Delimiter));
+        }
+
+        root.Add(new XElement(Namespace + "IsTruncated", result.IsTruncated));
+
+        foreach (var item in result.Objects)
+        {
+            root.Add(
+                new XElement(
+                    Namespace + "Contents",
+                    new XElement(Namespace + "Key", item.Key),
+                    new XElement(Namespace + "LastModified", FormatTimestamp(item.LastModified)),
+                    new XElement(Namespace + "ETag", QuoteETag(item.ETag)),
+                    new XElement(Namespace + "Size", item.Size),
+                    new XElement(Namespace + "StorageClass", item.StorageClass)));
+        }
+
+        foreach (var prefix in result.CommonPrefixes)
+        {
+            root.Add(
+                new XElement(
+                    Namespace + "CommonPrefixes",
+                    new XElement(Namespace + "Prefix", prefix)));
+        }
+
+        return Serialize(root);
+    }
+
     public static string ListVersions(S3ListVersionsResult result)
     {
         var root = new XElement(

@@ -50,6 +50,25 @@ public sealed class StsXmlTests
     }
 
     [Fact]
+    public void GetCallerIdentity_RendersArnUserIdAndAccount()
+    {
+        var xml = StsXml.GetCallerIdentity(
+            "arn:aws:iam::000000000000:user/APEXAMPLE",
+            "APEXAMPLE",
+            "request-4");
+        var root = XDocument.Parse(xml).Root!;
+
+        Assert.Equal("GetCallerIdentityResponse", root.Name.LocalName);
+        Assert.Equal(Ns, root.Name.Namespace);
+
+        var result = root.Element(Ns + "GetCallerIdentityResult")!;
+        Assert.Equal("arn:aws:iam::000000000000:user/APEXAMPLE", result.Element(Ns + "Arn")!.Value);
+        Assert.Equal("APEXAMPLE", result.Element(Ns + "UserId")!.Value);
+        Assert.Equal("000000000000", result.Element(Ns + "Account")!.Value);
+        Assert.Equal("request-4", root.Element(Ns + "ResponseMetadata")!.Element(Ns + "RequestId")!.Value);
+    }
+
+    [Fact]
     public void Error_RendersSenderTypeAndRequestId()
     {
         var xml = StsXml.Error(new StsError(StsErrorCodes.MalformedPolicyDocument, "bad policy", "request-3"));

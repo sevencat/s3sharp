@@ -535,8 +535,21 @@ public sealed class S3ClientSurfaceTests : IAsyncLifetime
             Assert.Single(listed.S3Objects ?? []);
         }
 
-        // Temporary credentials may not chain another session.
+        // `aws sts get-caller-identity` is the standard connectivity probe, and it
+        // has to answer for a session credential as well as for the root key.
+        var rootIdentity = await CallAsync(
+            () => sts.GetCallerIdentityAsync(new GetCallerIdentityRequest()),
+            "sts:GetCallerIdentity");
+        Assert.Equal(RootAccessKeyId, rootIdentity.UserId);
+        Assert.Equal("000000000000", rootIdentity.Account);
+
         using var chained = CreateStsClient(token.Credentials);
+        var sessionIdentity = await CallAsync(
+            () => chained.GetCallerIdentityAsync(new GetCallerIdentityRequest()),
+            "sts:GetCallerIdentity with a session");
+        Assert.StartsWith("arn:aws:sts::", sessionIdentity.Arn, StringComparison.Ordinal);
+
+        // Temporary credentials may not chain another session.
         var refused = await Assert.ThrowsAnyAsync<AmazonSecurityTokenServiceException>(
             () => chained.AssumeRoleAsync(
                 new AssumeRoleRequest
@@ -585,7 +598,9 @@ public sealed class S3ClientSurfaceTests : IAsyncLifetime
             () => s3.GetBucketAclAsync(new GetBucketAclRequest { BucketName = Bucket }));
         Assert.Equal(HttpStatusCode.NotImplemented, acl.StatusCode);
 
-        var copy = await Assert.ThrowsAnyAsync<AmazonS3Exception>(
+        // CopyObject is the server-side move behind `mc mirror`, `s3cmd cp` and
+        // `aws s3 cp s3://a s3://b`; it must work without a client round trip.
+        var copy = await CallAsync(
             () => s3.CopyObjectAsync(
                 new CopyObjectRequest
                 {
@@ -593,15 +608,34 @@ public sealed class S3ClientSurfaceTests : IAsyncLifetime
                     SourceKey = "source.bin",
                     DestinationBucket = Bucket,
                     DestinationKey = "copy.bin",
-                }));
-        Assert.Equal(HttpStatusCode.NotImplemented, copy.StatusCode);
+                }),
+            "CopyObject");
+        Assert.False(string.IsNullOrEmpty(copy.ETag));
+
+        using (var copied = await CallAsync(
+                   () => s3.GetObjectAsync(new GetObjectRequest { BucketName = Bucket, Key = "copy.bin" }),
+                   "GetObject of the copy"))
+        {
+            using var buffer = new MemoryStream();
+            await copied.ResponseStream.CopyToAsync(buffer);
+            Assert.Equal(CreatePayload(16, 41), buffer.ToArray());
+        }
 
         // ListObjects (v1) predates ListObjectsV2 but is still the default in
-        // older SDKs and in s3cmd; today only V2 is served.
-        var v1 = await Assert.ThrowsAnyAsync<AmazonS3Exception>(
-            () => s3.ListObjectsAsync(new ListObjectsRequest { BucketName = Bucket }));
-        Assert.Equal(HttpStatusCode.NotImplemented, v1.StatusCode);
-        Assert.Equal("NotImplemented", v1.ErrorCode);
+        // older SDKs and in s3cmd.
+        var v1 = await CallAsync(
+            () => s3.ListObjectsAsync(new ListObjectsRequest { BucketName = Bucket }),
+            "ListObjects v1");
+        Assert.Contains(v1.S3Objects ?? [], item => item.Key == "copy.bin");
+
+        // Versioning is off, so a probe gets the current keys as "null"
+        // versions instead of an error.
+        var versions = await CallAsync(
+            () => s3.ListVersionsAsync(new ListVersionsRequest { BucketName = Bucket }),
+            "ListObjectVersions");
+        Assert.Contains(
+            versions.Versions ?? [],
+            item => item.Key == "copy.bin" && item.VersionId == "null");
     }
 
     private AmazonS3Client CreateS3Client()

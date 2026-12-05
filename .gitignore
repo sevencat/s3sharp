@@ -427,3 +427,6 @@ FodyWeavers.xsd
 .idea
 bin
 /src/S3Sharp.Host/data
+/web/pnpm-workspace.yaml
+/web/package-lock.json
+/web/pnpm-lock.yaml

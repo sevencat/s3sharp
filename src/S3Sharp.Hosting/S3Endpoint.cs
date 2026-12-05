@@ -31,6 +31,11 @@ internal sealed class S3Endpoint
     private const string DecodedContentLengthHeader = "x-amz-decoded-content-length";
     private const string ContentMd5Header = "content-md5";
     private const string CopySourceHeader = "x-amz-copy-source";
+    private const string CopySourceIfMatchHeader = "x-amz-copy-source-if-match";
+    private const string CopySourceIfNoneMatchHeader = "x-amz-copy-source-if-none-match";
+    private const string CopySourceIfModifiedSinceHeader = "x-amz-copy-source-if-modified-since";
+    private const string CopySourceIfUnmodifiedSinceHeader = "x-amz-copy-source-if-unmodified-since";
+    private const string MetadataDirectiveHeader = "x-amz-metadata-directive";
     private const string StorageClassHeader = "x-amz-storage-class";
     private const string MetadataPrefix = "x-amz-meta-";
     private const string ChecksumHeaderPrefix = "x-amz-checksum-";
@@ -172,6 +177,12 @@ internal sealed class S3Endpoint
                 case DeleteObjectsOperation deleteObjects:
                     await DeleteObjectsAsync(scope, deleteObjects.BucketName);
                     break;
+                case CopyObjectOperation copy:
+                    await CopyObjectAsync(scope, copy.BucketName, copy.ObjectKey);
+                    break;
+                case ListObjectVersionsOperation versions:
+                    await ListObjectVersionsAsync(scope, versions.BucketName, query);
+                    break;
                 case CreateMultipartUploadOperation createUpload:
                     await CreateMultipartUploadAsync(scope, createUpload.BucketName, createUpload.ObjectKey);
                     break;
@@ -277,6 +288,7 @@ internal sealed class S3Endpoint
             UploadPartOperation uploadPart => Allows("s3:PutObject", uploadPart.BucketName, uploadPart.ObjectKey),
             CompleteMultipartUploadOperation completeUpload => Allows("s3:PutObject", completeUpload.BucketName, completeUpload.ObjectKey),
             AbortMultipartUploadOperation abortUpload => Allows("s3:AbortMultipartUpload", abortUpload.BucketName, abortUpload.ObjectKey),
+            ListObjectVersionsOperation versions => Allows("s3:ListBucketVersions", versions.BucketName, null),
             ListPartsOperation listParts => Allows("s3:ListMultipartUploadParts", listParts.BucketName, listParts.ObjectKey),
             ListMultipartUploadsOperation listUploads => Allows("s3:ListBucketMultipartUploads", listUploads.BucketName, null),
             _ => true,
@@ -468,12 +480,6 @@ internal sealed class S3Endpoint
         IReadOnlyDictionary<string, string?> query,
         bool isV2)
     {
-        if (!isV2)
-        {
-            await NotImplementedAsync(scope, "ListObjects");
-            return;
-        }
-
         var maxKeys = 1000;
         if (query.TryGetValue("max-keys", out var rawMaxKeys) && rawMaxKeys is not null
             && (!int.TryParse(rawMaxKeys, NumberStyles.None, CultureInfo.InvariantCulture, out maxKeys)
@@ -489,8 +495,9 @@ internal sealed class S3Endpoint
 
         var prefix = query.GetValueOrDefault("prefix");
         var delimiter = query.GetValueOrDefault("delimiter");
-        var continuationToken = query.GetValueOrDefault("continuation-token");
-        var startAfter = query.GetValueOrDefault("start-after");
+        var continuationToken = isV2 ? query.GetValueOrDefault("continuation-token") : null;
+        var startAfter = isV2 ? query.GetValueOrDefault("start-after") : null;
+        var marker = isV2 ? null : query.GetValueOrDefault("marker");
 
         if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
         {
@@ -502,10 +509,18 @@ internal sealed class S3Endpoint
             return;
         }
 
-        var listing = await scope.Store.ListObjectsAsync(
-            bucket,
-            new ListObjectsOptions(prefix, delimiter, maxKeys, continuationToken, startAfter),
-            scope.CancellationToken);
+        var listing = isV2
+            ? await scope.Store.ListObjectsAsync(
+                bucket,
+                new ListObjectsOptions(prefix, delimiter, maxKeys, continuationToken, startAfter),
+                scope.CancellationToken)
+            : await scope.Store.ListObjectsV1Async(
+                bucket,
+                prefix,
+                delimiter,
+                maxKeys,
+                marker,
+                scope.CancellationToken);
 
         var items = new List<S3ObjectInfo>(listing.Objects.Count);
         foreach (var record in listing.Objects)
@@ -516,6 +531,27 @@ internal sealed class S3Endpoint
                 record.ETag,
                 record.Size,
                 record.StorageClass));
+        }
+
+        if (!isV2)
+        {
+            // V1 continues from NextMarker, which carries whatever the store handed
+            // back for the previous page; a plain key would repeat the common prefix
+            // a page ended inside of.
+            await WriteXmlAsync(
+                scope.Http,
+                StatusCodes.Status200OK,
+                S3Xml.ListObjectsV1(new S3ListObjectsV1Result(
+                    bucket,
+                    items,
+                    listing.CommonPrefixes,
+                    Prefix: prefix,
+                    Delimiter: delimiter,
+                    Marker: marker,
+                    NextMarker: listing.NextContinuationToken,
+                    MaxKeys: maxKeys,
+                    IsTruncated: listing.IsTruncated)));
+            return;
         }
 
         var result = new S3ListObjectsV2Result(
@@ -535,6 +571,212 @@ internal sealed class S3Endpoint
             scope.Http,
             StatusCodes.Status200OK,
             S3Xml.ListObjectsV2(result));
+    }
+
+    /// <summary>
+    /// Copies one object inside the server. <c>mc mirror</c>, <c>s3cmd cp</c> and
+    /// <c>aws s3 cp s3://a s3://b</c> all go through this instead of a download
+    /// followed by an upload.
+    /// </summary>
+    private static async Task CopyObjectAsync(OperationScope scope, string bucket, string key)
+    {
+        var request = scope.Http.Request;
+
+        if (!S3NameValidator.IsValidObjectKey(key))
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.InvalidArgument,
+                "The object key is not valid.");
+            return;
+        }
+
+        if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        if (!TryParseCopySource(
+                request.Headers[CopySourceHeader].ToString(),
+                out var sourceBucket,
+                out var sourceKey))
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.InvalidArgument,
+                "The x-amz-copy-source header must identify an existing bucket and key.");
+            return;
+        }
+
+        if (await scope.Store.FindBucketAsync(sourceBucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        var source = await scope.Store.FindObjectAsync(
+            sourceBucket,
+            sourceKey,
+            versionId: null,
+            scope.CancellationToken);
+        if (source is null || source.IsDeleteMarker)
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.NoSuchKey,
+                "The specified key does not exist.");
+            return;
+        }
+
+        if (CopySourcePreconditionFailed(request, source))
+        {
+            await WriteErrorAsync(
+                scope.Http,
+                scope.RequestId,
+                S3ErrorCodes.PreconditionFailed,
+                "At least one of the preconditions you specified did not hold.");
+            return;
+        }
+
+        // A plain copy keeps the source's metadata; REPLACE takes the headers of
+        // this request instead, which is how a client retags an object in place.
+        var replaceMetadata = string.Equals(
+            request.Headers[MetadataDirectiveHeader].ToString(),
+            "REPLACE",
+            StringComparison.OrdinalIgnoreCase);
+
+        var contentType = replaceMetadata
+            ? (string.IsNullOrWhiteSpace(request.ContentType) ? DefaultContentType : request.ContentType)
+            : source.ContentType;
+        var storageClass = replaceMetadata
+            ? (string.IsNullOrWhiteSpace(request.Headers[StorageClassHeader].ToString())
+                ? DefaultStorageClass
+                : request.Headers[StorageClassHeader].ToString())
+            : source.StorageClass;
+        var metadataJson = replaceMetadata ? CollectMetadata(request) : source.MetadataJson;
+
+        var replaced = await scope.Store.FindObjectAsync(
+            bucket,
+            key,
+            versionId: null,
+            scope.CancellationToken);
+        if (replaced is not null)
+        {
+            await scope.Store.DeleteObjectVersionAsync(
+                bucket,
+                key,
+                replaced.VersionId,
+                scope.CancellationToken);
+        }
+
+        var record = new ObjectRecord(
+            bucket,
+            key,
+            VersionId: "null",
+            IsLatest: true,
+            IsDeleteMarker: false,
+            Size: source.Size,
+            ETag: source.ETag,
+            LastModifiedMs: scope.NowMs,
+            ContentType: contentType,
+            StorageClass: storageClass,
+            MetadataJson: metadataJson,
+            OwnerId: scope.Identity.AccessKeyId,
+            BlobPath: null);
+
+        // The source stream is closed before the replaced blob is deleted: copying
+        // an object onto itself with REPLACE would otherwise unlink the file the
+        // writer is still reading from.
+        ObjectRecord committed;
+        var content = await scope.Objects.GetAsync(source, scope.CancellationToken);
+        try
+        {
+            committed = await scope.Objects.PutAsync(record, content, scope.CancellationToken);
+        }
+        finally
+        {
+            await content.DisposeAsync();
+        }
+
+        if (replaced is not null)
+        {
+            await scope.Objects.DeleteAsync(replaced, scope.CancellationToken);
+        }
+
+        await WriteXmlAsync(
+            scope.Http,
+            StatusCodes.Status200OK,
+            S3Xml.CopyObjectResult(new S3CopyObjectResult(
+                DateTimeOffset.FromUnixTimeMilliseconds(committed.LastModifiedMs),
+                committed.ETag)));
+    }
+
+    /// <summary>
+    /// Lists object versions. Versioning is off, so every object has exactly one
+    /// version (<c>"null"</c>) and a client that probes for the version listing
+    /// gets the current keys rather than an error.
+    /// </summary>
+    private static async Task ListObjectVersionsAsync(
+        OperationScope scope,
+        string bucket,
+        IReadOnlyDictionary<string, string?> query)
+    {
+        if (!TryReadCount(query, "max-keys", 1000, out var maxKeys, out var error))
+        {
+            await WriteErrorAsync(scope.Http, scope.RequestId, S3ErrorCodes.InvalidArgument, error);
+            return;
+        }
+
+        var prefix = query.GetValueOrDefault("prefix");
+        var delimiter = query.GetValueOrDefault("delimiter");
+        var keyMarker = query.GetValueOrDefault("key-marker");
+        var versionIdMarker = query.GetValueOrDefault("version-id-marker");
+
+        if (await scope.Store.FindBucketAsync(bucket, scope.CancellationToken) is null)
+        {
+            await WriteNoSuchBucketAsync(scope);
+            return;
+        }
+
+        var listing = await scope.Store.ListObjectsV1Async(
+            bucket,
+            prefix,
+            delimiter,
+            maxKeys,
+            keyMarker,
+            scope.CancellationToken);
+
+        var versions = new List<S3ObjectVersionInfo>(listing.Objects.Count);
+        foreach (var record in listing.Objects)
+        {
+            versions.Add(new S3ObjectVersionInfo(
+                record.Key,
+                record.VersionId,
+                record.IsLatest,
+                DateTimeOffset.FromUnixTimeMilliseconds(record.LastModifiedMs),
+                record.ETag,
+                record.Size,
+                record.StorageClass));
+        }
+
+        await WriteXmlAsync(
+            scope.Http,
+            StatusCodes.Status200OK,
+            S3Xml.ListVersions(new S3ListVersionsResult(
+                bucket,
+                versions,
+                listing.CommonPrefixes,
+                Prefix: prefix,
+                Delimiter: delimiter,
+                KeyMarker: keyMarker,
+                VersionIdMarker: versionIdMarker,
+                NextKeyMarker: listing.NextContinuationToken,
+                MaxKeys: maxKeys,
+                IsTruncated: listing.IsTruncated)));
     }
 
     private static async Task PutObjectAsync(OperationScope scope, string bucket, string key)
@@ -1441,6 +1683,74 @@ internal sealed class S3Endpoint
                 response.Headers[property.Name] = value;
             }
         }
+    }
+
+    /// <summary>
+    /// Splits an <c>x-amz-copy-source</c> header into its bucket and key. The
+    /// header is URL-encoded and may start with a slash; an optional
+    /// <c>?versionId=</c> suffix is dropped because only the current version
+    /// exists.
+    /// </summary>
+    private static bool TryParseCopySource(string value, out string bucket, out string key)
+    {
+        bucket = string.Empty;
+        key = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var query = value.IndexOf('?', StringComparison.Ordinal);
+        var path = Uri.UnescapeDataString(query >= 0 ? value[..query] : value);
+        if (path.StartsWith('/'))
+        {
+            path = path[1..];
+        }
+
+        var separator = path.IndexOf('/', StringComparison.Ordinal);
+        if (separator <= 0 || separator == path.Length - 1)
+        {
+            return false;
+        }
+
+        bucket = path[..separator];
+        key = path[(separator + 1)..];
+        return S3NameValidator.IsValidBucketName(bucket) && S3NameValidator.IsValidObjectKey(key);
+    }
+
+    /// <summary>
+    /// Evaluates the <c>x-amz-copy-source-if-*</c> headers. They guard the copy
+    /// exactly like the <c>If-*</c> headers guard a GET, but the failure is a 412
+    /// rather than a 304.
+    /// </summary>
+    private static bool CopySourcePreconditionFailed(HttpRequest request, ObjectRecord source)
+    {
+        var lastModified = DateTimeOffset.FromUnixTimeMilliseconds(source.LastModifiedMs);
+        var lastModifiedSeconds = new DateTimeOffset(
+            lastModified.Ticks - (lastModified.Ticks % TimeSpan.TicksPerSecond),
+            lastModified.Offset);
+
+        var ifMatch = request.Headers[CopySourceIfMatchHeader].ToString();
+        if (!string.IsNullOrEmpty(ifMatch) && !AnyETagMatches(ifMatch, source.ETag))
+        {
+            return true;
+        }
+
+        var ifNoneMatch = request.Headers[CopySourceIfNoneMatchHeader].ToString();
+        if (!string.IsNullOrEmpty(ifNoneMatch) && AnyETagMatches(ifNoneMatch, source.ETag))
+        {
+            return true;
+        }
+
+        if (ParseHttpDate(request.Headers[CopySourceIfModifiedSinceHeader].ToString()) is { } ifModifiedSince
+            && lastModifiedSeconds <= ifModifiedSince)
+        {
+            return true;
+        }
+
+        return ParseHttpDate(request.Headers[CopySourceIfUnmodifiedSinceHeader].ToString()) is { } ifUnmodifiedSince
+            && lastModifiedSeconds > ifUnmodifiedSince;
     }
 
     /// <summary>

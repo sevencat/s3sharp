@@ -9,7 +9,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\S3Sharp.Core\S3Sharp.Core.csproj" />
     <ProjectReference Include="..\S3Sharp.Protocol.S3\S3Sharp.Protocol.S3.csproj" />
   </ItemGroup>
 

@@ -295,6 +295,86 @@ public sealed class StsEndpointTests : IAsyncLifetime
         Assert.Equal(StsErrorCodes.ValidationError, ErrorCodeOf(response));
     }
 
+    [Fact]
+    public async Task GetCallerIdentity_ReturnsTheSigningKey()
+    {
+        var response = await SendAsync("Action=GetCallerIdentity&Version=2011-06-15");
+
+        Assert.Equal(StatusCodes.Status200OK, response.Status);
+
+        var result = XDocument.Parse(response.Body)
+            .Root!
+            .Element(StsXml.Namespace + "GetCallerIdentityResult")!;
+
+        Assert.Equal(
+            $"arn:aws:iam::{StsXml.AccountId}:user/{ParentAccessKeyId}",
+            result.Element(StsXml.Namespace + "Arn")!.Value);
+        Assert.Equal(ParentAccessKeyId, result.Element(StsXml.Namespace + "UserId")!.Value);
+        Assert.Equal(StsXml.AccountId, result.Element(StsXml.Namespace + "Account")!.Value);
+    }
+
+    [Fact]
+    public async Task GetCallerIdentity_WithTemporaryCredentials_AnswersInsteadOfRefusing()
+    {
+        const string sessionAccessKeyId = "ASIATEMPSESSION00001";
+        const string sessionSecret = "temporary-session-secret";
+        const string sessionToken = "temp-token";
+
+        await _store.CreateStsSessionAsync(
+            new StsSessionRecord(
+                sessionToken,
+                sessionAccessKeyId,
+                sessionSecret,
+                ParentAccessKeyId,
+                Timestamp.ToUnixTimeMilliseconds(),
+                Timestamp.AddHours(1).ToUnixTimeMilliseconds(),
+                PolicyJson: null));
+
+        var response = await SendAsync(
+            "Action=GetCallerIdentity",
+            accessKey: sessionAccessKeyId,
+            secret: sessionSecret,
+            securityToken: sessionToken);
+
+        Assert.Equal(StatusCodes.Status200OK, response.Status);
+
+        var result = XDocument.Parse(response.Body)
+            .Root!
+            .Element(StsXml.Namespace + "GetCallerIdentityResult")!;
+
+        Assert.Equal(
+            $"arn:aws:sts::{StsXml.AccountId}:assumed-role/{ParentAccessKeyId}/{sessionAccessKeyId}",
+            result.Element(StsXml.Namespace + "Arn")!.Value);
+        Assert.Equal(sessionAccessKeyId, result.Element(StsXml.Namespace + "UserId")!.Value);
+    }
+
+    [Fact]
+    public async Task GetCallerIdentity_WithExpiredSession_Returns403ExpiredToken()
+    {
+        const string sessionAccessKeyId = "ASIATEMPSESSION00002";
+        const string sessionSecret = "expired-session-secret";
+        const string sessionToken = "expired-token";
+
+        await _store.CreateStsSessionAsync(
+            new StsSessionRecord(
+                sessionToken,
+                sessionAccessKeyId,
+                sessionSecret,
+                ParentAccessKeyId,
+                Timestamp.AddHours(-2).ToUnixTimeMilliseconds(),
+                Timestamp.AddHours(-1).ToUnixTimeMilliseconds(),
+                PolicyJson: null));
+
+        var response = await SendAsync(
+            "Action=GetCallerIdentity",
+            accessKey: sessionAccessKeyId,
+            secret: sessionSecret,
+            securityToken: sessionToken);
+
+        Assert.Equal(StatusCodes.Status403Forbidden, response.Status);
+        Assert.Equal(StsErrorCodes.ExpiredToken, ErrorCodeOf(response));
+    }
+
     private async Task<StsResponse> SendAsync(
         string body,
         string accessKey = ParentAccessKeyId,

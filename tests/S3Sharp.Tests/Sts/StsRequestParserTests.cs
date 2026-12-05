@@ -101,9 +101,34 @@ public sealed class StsRequestParserTests
     [Fact]
     public void UnknownAction_ReturnsInvalidAction()
     {
-        Assert.False(StsRequestParser.TryParse(Params(("Action", "GetCallerIdentity")), out _, out var error));
+        Assert.False(StsRequestParser.TryParse(Params(("Action", "GetFederationToken")), out _, out var error));
         Assert.Equal(StsErrorCodes.InvalidAction, error!.Code);
         Assert.Equal(400, error.StatusCode);
+    }
+
+    [Fact]
+    public void GetCallerIdentity_NeedsNoSessionParameters()
+    {
+        Assert.True(StsRequestParser.TryParse(
+            Params(("Action", "GetCallerIdentity")),
+            out var request,
+            out var error));
+
+        Assert.Null(error);
+        Assert.Equal(StsAction.GetCallerIdentity, request!.Action);
+        Assert.Equal(0, request.DurationSeconds);
+        Assert.Equal(string.Empty, request.RoleSessionName);
+    }
+
+    [Fact]
+    public void GetCallerIdentity_IgnoresDurationBounds()
+    {
+        Assert.True(StsRequestParser.TryParse(
+            Params(("Action", "GetCallerIdentity"), ("DurationSeconds", "1")),
+            out var request,
+            out _));
+
+        Assert.Equal(0, request!.DurationSeconds);
     }
 
     [Theory]

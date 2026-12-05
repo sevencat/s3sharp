@@ -5,6 +5,7 @@ public enum StsAction
 {
     AssumeRole,
     GetSessionToken,
+    GetCallerIdentity,
 }
 
 /// <summary>The limits AWS documents for the two supported actions.</summary>

@@ -93,6 +93,31 @@ public sealed class S3XmlTests
     }
 
     [Fact]
+    public void ListObjectsV1_RendersMarkerAndNextMarkerWithoutAKeyCount()
+    {
+        var xml = S3Xml.ListObjectsV1(new S3ListObjectsV1Result(
+            "photos",
+            new[] { new S3ObjectInfo("b.txt", Timestamp, "abc", 7) },
+            new[] { "c/" },
+            Prefix: string.Empty,
+            Delimiter: "/",
+            Marker: "a.txt",
+            NextMarker: "next",
+            MaxKeys: 1,
+            IsTruncated: true));
+
+        var root = XDocument.Parse(xml).Root!;
+
+        Assert.Equal("ListBucketResult", root.Name.LocalName);
+        Assert.Equal(Ns, root.Name.Namespace);
+        Assert.Equal("a.txt", root.Element(Ns + "Marker")!.Value);
+        Assert.Equal("next", root.Element(Ns + "NextMarker")!.Value);
+        Assert.Null(root.Element(Ns + "KeyCount"));
+        Assert.Equal("7", root.Element(Ns + "Contents")!.Element(Ns + "Size")!.Value);
+        Assert.Equal("c/", root.Element(Ns + "CommonPrefixes")!.Element(Ns + "Prefix")!.Value);
+    }
+
+    [Fact]
     public void ListVersions_RendersVersionsAndDeleteMarkers()
     {
         var xml = S3Xml.ListVersions(new S3ListVersionsResult(

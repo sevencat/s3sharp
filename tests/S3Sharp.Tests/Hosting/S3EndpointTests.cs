@@ -193,6 +193,211 @@ public sealed class S3EndpointTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CopyObject_CopiesBytesMetadataAndETag()
+    {
+        var payload = CreatePayload(2048);
+        var put = await SendAsync(
+            "PUT",
+            "/photos/source.bin",
+            payload,
+            headers: new Dictionary<string, string>
+            {
+                ["Content-Type"] = "application/x-test",
+                ["x-amz-meta-tag"] = "original",
+            });
+        var sourceETag = put.Headers["ETag"].ToString();
+
+        var copy = await SendAsync(
+            "PUT",
+            "/photos/target.bin",
+            headers: new Dictionary<string, string>
+            {
+                ["x-amz-copy-source"] = "/photos/source.bin",
+            });
+
+        Assert.Equal(StatusCodes.Status200OK, copy.Status);
+        Assert.Equal(sourceETag, Element(XDocument.Parse(copy.Text), "ETag"));
+
+        var get = await SendAsync("GET", "/photos/target.bin");
+        Assert.Equal(StatusCodes.Status200OK, get.Status);
+        Assert.Equal(payload, get.Body);
+        Assert.Equal("application/x-test", get.ContentType);
+        Assert.Equal("original", get.Headers["x-amz-meta-tag"].ToString());
+    }
+
+    [Fact]
+    public async Task CopyObject_WithReplaceDirective_SwapsMetadataButKeepsBytes()
+    {
+        var payload = CreatePayload(512);
+        await SendAsync(
+            "PUT",
+            "/photos/replace-source.bin",
+            payload,
+            headers: new Dictionary<string, string>
+            {
+                ["Content-Type"] = "application/x-test",
+                ["x-amz-meta-tag"] = "original",
+            });
+
+        var copy = await SendAsync(
+            "PUT",
+            "/photos/replace-target.bin",
+            headers: new Dictionary<string, string>
+            {
+                ["x-amz-copy-source"] = "/photos/replace-source.bin",
+                ["x-amz-metadata-directive"] = "REPLACE",
+                ["Content-Type"] = "text/plain",
+                ["x-amz-meta-tag"] = "replaced",
+            });
+
+        Assert.Equal(StatusCodes.Status200OK, copy.Status);
+
+        var get = await SendAsync("GET", "/photos/replace-target.bin");
+        Assert.Equal(payload, get.Body);
+        Assert.Equal("text/plain", get.ContentType);
+        Assert.Equal("replaced", get.Headers["x-amz-meta-tag"].ToString());
+    }
+
+    [Fact]
+    public async Task CopyObject_OntoItselfWithReplace_KeepsThePayloadReadable()
+    {
+        var payload = CreatePayload(300);
+        await SendAsync(
+            "PUT",
+            "/photos/self.bin",
+            payload,
+            headers: new Dictionary<string, string> { ["x-amz-meta-tag"] = "before" });
+
+        var copy = await SendAsync(
+            "PUT",
+            "/photos/self.bin",
+            headers: new Dictionary<string, string>
+            {
+                ["x-amz-copy-source"] = "/photos/self.bin",
+                ["x-amz-metadata-directive"] = "REPLACE",
+                ["x-amz-meta-tag"] = "after",
+            });
+
+        Assert.Equal(StatusCodes.Status200OK, copy.Status);
+
+        var get = await SendAsync("GET", "/photos/self.bin");
+        Assert.Equal(StatusCodes.Status200OK, get.Status);
+        Assert.Equal(payload, get.Body);
+        Assert.Equal("after", get.Headers["x-amz-meta-tag"].ToString());
+    }
+
+    [Fact]
+    public async Task CopyObject_OfMissingSource_Returns404NoSuchKey()
+    {
+        var copy = await SendAsync(
+            "PUT",
+            "/photos/nowhere.bin",
+            headers: new Dictionary<string, string>
+            {
+                ["x-amz-copy-source"] = "/photos/missing.bin",
+            });
+
+        Assert.Equal(StatusCodes.Status404NotFound, copy.Status);
+        Assert.Equal(S3ErrorCodes.NoSuchKey, ErrorCodeOf(copy));
+    }
+
+    [Fact]
+    public async Task CopyObject_WithFailedIfMatch_Returns412()
+    {
+        await SendAsync("PUT", "/photos/guarded.bin", CreatePayload(64));
+
+        var copy = await SendAsync(
+            "PUT",
+            "/photos/guarded-copy.bin",
+            headers: new Dictionary<string, string>
+            {
+                ["x-amz-copy-source"] = "/photos/guarded.bin",
+                ["x-amz-copy-source-if-match"] = "\u0022deadbeefdeadbeefdeadbeefdeadbeef\u0022",
+            });
+
+        Assert.Equal(StatusCodes.Status412PreconditionFailed, copy.Status);
+        Assert.Equal(S3ErrorCodes.PreconditionFailed, ErrorCodeOf(copy));
+    }
+
+    [Fact]
+    public async Task ListObjectsV1_PaginatesWithNextMarker()
+    {
+        foreach (var key in new[] { "logs/2024/a.txt", "logs/2024/b.txt", "logs/2025/c.txt", "top.txt" })
+        {
+            var put = await SendAsync("PUT", "/photos/" + key, CreatePayload(16));
+            Assert.Equal(StatusCodes.Status200OK, put.Status);
+        }
+
+        var first = await SendAsync(
+            "GET",
+            "/photos",
+            query: new[] { Pair("delimiter", "/"), Pair("max-keys", "1") });
+
+        Assert.Equal(StatusCodes.Status200OK, first.Status);
+        var firstDocument = XDocument.Parse(first.Text);
+        Assert.Equal("true", Element(firstDocument, "IsTruncated"));
+        Assert.Equal(new[] { "logs/" }, CommonPrefixes(firstDocument));
+        Assert.Empty(Contents(firstDocument));
+
+        var marker = Element(firstDocument, "NextMarker");
+        Assert.False(string.IsNullOrEmpty(marker));
+
+        var second = await SendAsync(
+            "GET",
+            "/photos",
+            query: new[] { Pair("delimiter", "/"), Pair("max-keys", "1"), Pair("marker", marker) });
+
+        Assert.Equal(StatusCodes.Status200OK, second.Status);
+        var secondDocument = XDocument.Parse(second.Text);
+        Assert.Equal("false", Element(secondDocument, "IsTruncated"));
+        Assert.Equal(new[] { "top.txt" }, Contents(secondDocument));
+        Assert.Empty(CommonPrefixes(secondDocument));
+    }
+
+    [Fact]
+    public async Task ListObjectsV1_ResumesFromAPlainKeyMarker()
+    {
+        foreach (var key in new[] { "a.txt", "b.txt", "c.txt" })
+        {
+            await SendAsync("PUT", "/photos/" + key, CreatePayload(8));
+        }
+
+        var page = await SendAsync("GET", "/photos", query: new[] { Pair("marker", "a.txt") });
+
+        Assert.Equal(StatusCodes.Status200OK, page.Status);
+        Assert.Equal(new[] { "b.txt", "c.txt" }, Contents(XDocument.Parse(page.Text)));
+    }
+
+    [Fact]
+    public async Task ListObjectVersions_ReportsOneNullVersionPerObject()
+    {
+        await SendAsync("PUT", "/photos/versioned.txt", CreatePayload(32));
+
+        var response = await SendAsync("GET", "/photos", query: new[] { Pair("versions", string.Empty) });
+
+        Assert.Equal(StatusCodes.Status200OK, response.Status);
+        var document = XDocument.Parse(response.Text);
+        Assert.Equal("false", Element(document, "IsTruncated"));
+
+        var version = Assert.Single(
+            document.Root!.Elements(S3Xml.Namespace + "Version").ToArray());
+        Assert.Equal("versioned.txt", version.Element(S3Xml.Namespace + "Key")!.Value);
+        Assert.Equal("null", version.Element(S3Xml.Namespace + "VersionId")!.Value);
+        Assert.Equal("true", version.Element(S3Xml.Namespace + "IsLatest")!.Value);
+    }
+
+    [Fact]
+    public async Task ListObjectVersions_OnAnEmptyBucket_ReturnsAnEmptyListing()
+    {
+        var response = await SendAsync("GET", "/photos", query: new[] { Pair("versions", string.Empty) });
+
+        Assert.Equal(StatusCodes.Status200OK, response.Status);
+        var document = XDocument.Parse(response.Text);
+        Assert.Empty(document.Root!.Elements(S3Xml.Namespace + "Version"));
+        Assert.Equal("false", Element(document, "IsTruncated"));
+    }
+
+    [Fact]
     public async Task Delete_RemovesTheObjectAndThenReturns404()
     {
         await SendAsync("PUT", "/photos/gone.txt", CreatePayload(64));

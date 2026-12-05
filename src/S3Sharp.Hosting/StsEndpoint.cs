@@ -87,13 +87,15 @@ internal sealed class StsEndpoint
         var securityToken = context.Request.Headers[SecurityTokenHeader].ToString();
         if (!string.IsNullOrEmpty(securityToken))
         {
-            await RejectTemporaryCredentialsAsync(
+            await HandleTemporaryCredentialsAsync(
                 context,
                 store,
                 authorization,
                 securityToken,
+                body,
                 payloadHash,
                 now,
+                nowMs,
                 requestId,
                 cancellationToken);
             return;
@@ -145,7 +147,20 @@ internal sealed class StsEndpoint
             return;
         }
 
-        if (request!.Action == StsAction.AssumeRole)
+        if (request!.Action == StsAction.GetCallerIdentity)
+        {
+            // Answering the caller's own identity needs no session, so it is
+            // served before any policy or duration handling.
+            await WriteCallerIdentityAsync(
+                context,
+                parent.AccessKeyId,
+                $"arn:aws:iam::{StsXml.AccountId}:user/{parent.AccessKeyId}",
+                requestId,
+                cancellationToken);
+            return;
+        }
+
+        if (request.Action == StsAction.AssumeRole)
         {
             if (request.Policy is not null
                 && !S3Policy.TryParse(request.Policy, out _, out var policyError))
@@ -179,17 +194,20 @@ internal sealed class StsEndpoint
     }
 
     /// <summary>
-    /// Resolves a request signed with temporary credentials, verifies its
-    /// signature, and then refuses it: both STS actions mint a session rooted in
-    /// a static key, so a temporary credential cannot chain another session.
+    /// Resolves a request signed with temporary credentials and verifies its
+    /// signature against the session secret. Only <c>GetCallerIdentity</c> is
+    /// answered: both actions that mint a session are rooted in a static key, so
+    /// a temporary credential may not chain another one.
     /// </summary>
-    private static async Task RejectTemporaryCredentialsAsync(
+    private static async Task HandleTemporaryCredentialsAsync(
         HttpContext context,
         MetadataStore store,
         SigV4AuthorizationHeader authorization,
         string securityToken,
+        byte[] body,
         string payloadHash,
         DateTimeOffset now,
+        long nowMs,
         string requestId,
         CancellationToken cancellationToken)
     {
@@ -202,6 +220,18 @@ internal sealed class StsEndpoint
                 new StsError(
                     StsErrorCodes.InvalidClientTokenId,
                     "The security token included in the request is invalid.",
+                    requestId),
+                cancellationToken);
+            return;
+        }
+
+        if (session.ExpiresAtMs <= nowMs)
+        {
+            await WriteErrorAsync(
+                context,
+                new StsError(
+                    StsErrorCodes.ExpiredToken,
+                    "The security token included in the request is expired.",
                     requestId),
                 cancellationToken);
             return;
@@ -221,12 +251,43 @@ internal sealed class StsEndpoint
             return;
         }
 
-        await WriteErrorAsync(
+        if (!StsRequestParser.TryParse(CollectParameters(context.Request, body), out var request, out var parseError))
+        {
+            await WriteErrorAsync(context, parseError! with { RequestId = requestId }, cancellationToken);
+            return;
+        }
+
+        if (request!.Action != StsAction.GetCallerIdentity)
+        {
+            await WriteErrorAsync(
+                context,
+                new StsError(
+                    StsErrorCodes.AccessDenied,
+                    "Temporary credentials cannot be used to obtain another session.",
+                    requestId),
+                cancellationToken);
+            return;
+        }
+
+        await WriteCallerIdentityAsync(
             context,
-            new StsError(
-                StsErrorCodes.AccessDenied,
-                "Temporary credentials cannot be used to obtain another session.",
-                requestId),
+            session.AccessKeyId,
+            $"arn:aws:sts::{StsXml.AccountId}:assumed-role/{session.ParentAccessKeyId}/{session.AccessKeyId}",
+            requestId,
+            cancellationToken);
+    }
+
+    private static Task WriteCallerIdentityAsync(
+        HttpContext context,
+        string userId,
+        string arn,
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/xml; charset=utf-8";
+        return context.Response.WriteAsync(
+            StsXml.GetCallerIdentity(arn, userId, requestId),
             cancellationToken);
     }
 

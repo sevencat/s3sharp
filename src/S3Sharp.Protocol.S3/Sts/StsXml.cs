@@ -11,7 +11,11 @@ public static class StsXml
 
     private const string Declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
     private const string TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'";
-    private const string AccountId = "000000000000";
+    /// <summary>
+    /// The single account every identity belongs to. S3Sharp is one tenant, so
+    /// STS answers with a fixed account id instead of inventing numbers.
+    /// </summary>
+    public const string AccountId = "000000000000";
 
     public static string AssumeRole(string roleSessionName, StsCredentials credentials, string requestId)
     {
@@ -47,6 +51,28 @@ public static class StsXml
             new XElement(
                 Namespace + "GetSessionTokenResult",
                 Credentials(credentials)),
+            ResponseMetadata(requestId));
+
+        return Serialize(root);
+    }
+
+    /// <summary>
+    /// Answers <c>GetCallerIdentity</c>; <paramref name="arn"/> and
+    /// <paramref name="userId"/> describe the identity that signed the request.
+    /// </summary>
+    public static string GetCallerIdentity(string arn, string userId, string requestId)
+    {
+        ArgumentNullException.ThrowIfNull(arn);
+        ArgumentNullException.ThrowIfNull(userId);
+        ArgumentNullException.ThrowIfNull(requestId);
+
+        var root = new XElement(
+            Namespace + "GetCallerIdentityResponse",
+            new XElement(
+                Namespace + "GetCallerIdentityResult",
+                new XElement(Namespace + "Arn", arn),
+                new XElement(Namespace + "UserId", userId),
+                new XElement(Namespace + "Account", AccountId)),
             ResponseMetadata(requestId));
 
         return Serialize(root);

@@ -203,6 +203,45 @@ public sealed class MetadataObjectsTests : IDisposable
     }
 
     [Fact]
+    public async Task ListObjectsV1_ResumesFromItsOwnMarkerOrAPlainKey()
+    {
+        await CreateBucketAsync();
+        await PutAllAsync("a/1", "a/2", "b/1", "root");
+
+        var first = await _store.ListObjectsV1Async(
+            BucketName,
+            prefix: null,
+            delimiter: "/",
+            maxKeys: 1,
+            marker: null);
+
+        Assert.Equal(new[] { "a/" }, first.CommonPrefixes);
+        Assert.True(first.IsTruncated);
+        Assert.NotNull(first.NextContinuationToken);
+
+        // The marker it handed back resumes past the whole prefix instead of
+        // repeating it, which a plain key comparison would do.
+        var second = await _store.ListObjectsV1Async(
+            BucketName,
+            prefix: null,
+            delimiter: "/",
+            maxKeys: 1,
+            marker: first.NextContinuationToken);
+
+        Assert.Equal(new[] { "b/" }, second.CommonPrefixes);
+
+        // A marker the caller picked is still treated as a key.
+        var fromKey = await _store.ListObjectsV1Async(
+            BucketName,
+            prefix: null,
+            delimiter: null,
+            maxKeys: 10,
+            marker: "a/2");
+
+        Assert.Equal(new[] { "b/1", "root" }, fromKey.Objects.Select(record => record.Key));
+    }
+
+    [Fact]
     public async Task ListObjects_OrdersKeysByUtf8Bytes()
     {
         await CreateBucketAsync();

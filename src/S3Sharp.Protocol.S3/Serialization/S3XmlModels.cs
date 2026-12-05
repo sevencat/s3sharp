@@ -50,6 +50,21 @@ public sealed record S3ListObjectsV2Result(
     string? NextContinuationToken = null,
     string? StartAfter = null);
 
+/// <summary>
+/// The payload of a <c>ListObjects</c> (v1) response. V1 has no key count and
+/// reports continuation through <see cref="NextMarker"/> instead of a token.
+/// </summary>
+public sealed record S3ListObjectsV1Result(
+    string Bucket,
+    IReadOnlyList<S3ObjectInfo> Objects,
+    IReadOnlyList<string> CommonPrefixes,
+    string? Prefix = null,
+    string? Delimiter = null,
+    string? Marker = null,
+    string? NextMarker = null,
+    int MaxKeys = 1000,
+    bool IsTruncated = false);
+
 /// <summary>The payload of a <c>ListObjectVersions</c> response.</summary>
 public sealed record S3ListVersionsResult(
     string Bucket,

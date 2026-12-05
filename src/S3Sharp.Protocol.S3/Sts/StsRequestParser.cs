@@ -114,6 +114,12 @@ public static partial class StsRequestParser
             return true;
         }
 
+        if (value.Equals(nameof(StsAction.GetCallerIdentity), StringComparison.OrdinalIgnoreCase))
+        {
+            action = StsAction.GetCallerIdentity;
+            return true;
+        }
+
         action = default;
         return false;
     }
@@ -126,6 +132,14 @@ public static partial class StsRequestParser
     {
         durationSeconds = StsLimits.DefaultDurationSeconds;
         error = null;
+
+        // GetCallerIdentity mints nothing, so it has no session to bound; any
+        // DurationSeconds a client sends is irrelevant and is not validated.
+        if (action == StsAction.GetCallerIdentity)
+        {
+            durationSeconds = 0;
+            return true;
+        }
 
         var text = Get(parameters, "DurationSeconds");
         if (string.IsNullOrEmpty(text))

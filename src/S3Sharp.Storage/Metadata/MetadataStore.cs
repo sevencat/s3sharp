@@ -394,6 +394,38 @@ public sealed partial class MetadataStore : IMetadataStore, IAsyncDisposable
             truncated ? EncodeToken(lastKind, lastValue!) : null));
     }
 
+    /// <summary>
+    /// Serves a <c>ListObjects</c> (v1) page. The marker is either a key the
+    /// caller picked, which resumes strictly after that key, or the marker this
+    /// method itself returned for the previous page. The second form has to be
+    /// understood too: a page that ends inside a common prefix resumes past the
+    /// whole prefix, which a plain key comparison cannot express.
+    /// </summary>
+    public Task<ObjectListing> ListObjectsV1Async(
+        string bucket,
+        string? prefix,
+        string? delimiter,
+        int maxKeys,
+        string? marker,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(bucket);
+
+        var options = !string.IsNullOrEmpty(marker) && TryDecodeMarker(marker)
+            ? new ListObjectsOptions(
+                Prefix: prefix,
+                Delimiter: delimiter,
+                MaxKeys: maxKeys,
+                ContinuationToken: marker)
+            : new ListObjectsOptions(
+                Prefix: prefix,
+                Delimiter: delimiter,
+                MaxKeys: maxKeys,
+                StartAfter: string.IsNullOrEmpty(marker) ? null : marker);
+
+        return ListObjectsAsync(bucket, options, cancellationToken);
+    }
+
     public Task<IReadOnlyList<ObjectRecord>> ListObjectVersionsAsync(
         string bucket,
         string? prefix = null,
@@ -657,6 +689,19 @@ public sealed partial class MetadataStore : IMetadataStore, IAsyncDisposable
             .TrimEnd('=')
             .Replace('+', '-')
             .Replace('/', '_');
+    }
+
+    private static bool TryDecodeMarker(string marker)
+    {
+        try
+        {
+            DecodeToken(marker);
+            return true;
+        }
+        catch (MetadataTokenException)
+        {
+            return false;
+        }
     }
 
     private static (char Kind, string Value) DecodeToken(string token)
