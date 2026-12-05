@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>S3Sharp.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.S3" Version="4.1.4" />
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.1.2" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\S3Sharp.Hosting\S3Sharp.Hosting.csproj" />
+    <!-- Built so the durability test can launch it as a separate process and kill it. -->
+    <ProjectReference Include="..\S3Sharp.CrashWriter\S3Sharp.CrashWriter.csproj" ReferenceOutputAssembly="false" />
+    <!-- Built so the crash-recovery test can kill a real host instead of simulating it. -->
+    <ProjectReference Include="..\..\src\S3Sharp.Host\S3Sharp.Host.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

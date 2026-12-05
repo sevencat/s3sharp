@@ -1,0 +1,19 @@
+<Project>
+
+  <PropertyGroup>
+    <!-- net8.0 for legacy embedders, net10.0 (LTS) as the primary baseline. -->
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+
+    <!-- Pinned: SDK 8.0.x only ships C# 12. Raising this would silently diverge the two legs. -->
+    <LangVersion>12</LangVersion>
+
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <IsPackable>false</IsPackable>
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+</Project>

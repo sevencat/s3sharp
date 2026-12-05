@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>S3Sharp.Storage</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\S3Sharp.Core\S3Sharp.Core.csproj" />
+    <ProjectReference Include="..\S3Sharp.Protocol.S3\S3Sharp.Protocol.S3.csproj" />
+  </ItemGroup>
+
+</Project>

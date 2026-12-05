@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>S3Sharp.Protocol.S3</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\S3Sharp.Core\S3Sharp.Core.csproj" />
+  </ItemGroup>
+
+</Project>

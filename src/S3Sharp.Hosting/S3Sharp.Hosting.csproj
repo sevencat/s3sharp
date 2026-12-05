@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>S3Sharp.Hosting</RootNamespace>
+    <!-- Set to true when the package is actually published; kept here as the intent marker. -->
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The console is built as one self-contained HTML document and gzipped by
+         the web build. The resource is optional so `dotnet build` stays green
+         without Node; /s3/admin then falls through to 404. -->
+    <EmbeddedResource Include="Admin\admin.html.gz"
+                      LogicalName="S3Sharp.Hosting.Admin.admin.html.gz"
+                      Condition="Exists('Admin\admin.html.gz')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\S3Sharp.Core\S3Sharp.Core.csproj" />
+    <ProjectReference Include="..\S3Sharp.Protocol.S3\S3Sharp.Protocol.S3.csproj" />
+    <ProjectReference Include="..\S3Sharp.Storage\S3Sharp.Storage.csproj" />
+  </ItemGroup>
+
+</Project>

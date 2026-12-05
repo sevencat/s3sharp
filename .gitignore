@@ -425,3 +425,5 @@ FodyWeavers.xsd
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
 .idea
+bin
+/src/S3Sharp.Host/data
